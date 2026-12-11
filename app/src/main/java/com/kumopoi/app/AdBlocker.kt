@@ -43,7 +43,6 @@ object AdBlocker {
             '{display:none!important;height:0!important;}';
           var s = document.createElement('style'); s.textContent = css;
           (document.head || document.documentElement).appendChild(s);
-          window.open = function(){ return null; };  // blokir popup
         })();
     """
 }

@@ -1,10 +1,12 @@
 package com.kumopoi.app
 
 import android.annotation.SuppressLint
+import android.app.Dialog
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
+import android.os.Message
 import android.webkit.*
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
@@ -15,7 +17,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var swipe: SwipeRefreshLayout
     private var fileCallback: ValueCallback<Array<Uri>>? = null
+    private var popupDialog: Dialog? = null
     private lateinit var startUrl: String
+
+    // Domain yang boleh dibuka di dalam aplikasi / jendela login
+    private val LOGIN_HOSTS = listOf("kumopoi.com", "google.com", "googleapis.com",
+        "gstatic.com", "googleusercontent.com", "facebook.com")
+
+    private fun isLoginHost(u: Uri?): Boolean {
+        val h = u?.host ?: return false
+        return LOGIN_HOSTS.any { h == it || h.endsWith(".$it") }
+    }
 
     private val filePicker = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -27,6 +39,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
+    private fun applySettings(w: WebView) {
+        w.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            loadWithOverviewMode = true
+            useWideViewPort = true
+            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            // Popup diizinkan (untuk login Google), tapi disaring di onCreateWindow
+            javaScriptCanOpenWindowsAutomatically = true
+            setSupportMultipleWindows(true)
+            userAgentString = userAgentString.replace("; wv", "")
+        }
+        CookieManager.getInstance().setAcceptThirdPartyCookies(w, true)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         webView = WebView(this)
@@ -34,21 +62,9 @@ class MainActivity : AppCompatActivity() {
         setContentView(swipe)
         startUrl = getString(R.string.start_url)
 
-        webView.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            databaseEnabled = true
-            loadWithOverviewMode = true
-            useWideViewPort = true
-            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            javaScriptCanOpenWindowsAutomatically = false
-            setSupportMultipleWindows(false)
-            // Samarkan sebagai Chrome biasa (sebagian situs menolak WebView)
-            userAgentString = userAgentString.replace("; wv", "")
-        }
-        DohClient.userAgent = webView.settings.userAgentString
+        applySettings(webView)
         CookieManager.getInstance().setAcceptCookie(true)
-        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+        DohClient.userAgent = webView.settings.userAgentString
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(view: WebView, req: WebResourceRequest): WebResourceResponse? {
@@ -59,15 +75,13 @@ class MainActivity : AppCompatActivity() {
             override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean {
                 val url = req.url
                 val scheme = url.scheme ?: ""
-                if (AdBlocker.isAd(url)) return true                 // link/redirect iklan: blokir
+                if (AdBlocker.isAd(url)) return true
                 if (scheme == "http" || scheme == "https") {
-                    // Link luar yang diklik (Shopee, dll) dibuka di browser; sisanya tetap di aplikasi
-                    if (req.hasGesture() && url.host?.endsWith("kumopoi.com") != true) {
-                        openExternal(url); return true
-                    }
+                    if (isLoginHost(url)) return false                 // situs & login Google tetap di aplikasi
+                    if (req.hasGesture()) { openExternal(url); return true }  // link luar yang diklik
                     return false
                 }
-                openExternal(url)                                    // whatsapp:, tel:, intent:, dll
+                openExternal(url)
                 return true
             }
 
@@ -76,13 +90,13 @@ class MainActivity : AppCompatActivity() {
             }
             override fun onPageFinished(view: WebView, url: String) {
                 view.evaluateJavascript(AdBlocker.HIDE_ADS_JS, null)
+                CookieManager.getInstance().flush()
                 swipe.isRefreshing = false
             }
 
             override fun onReceivedError(view: WebView, req: WebResourceRequest, err: WebResourceError) {
                 if (req.isForMainFrame) {
                     swipe.isRefreshing = false
-                    // Tampilkan pesan error asli supaya mudah dicari penyebabnya
                     view.loadDataWithBaseURL(null,
                         "<html><body style='font-family:sans-serif;text-align:center;padding:35% 20px 0'>" +
                         "<h3>Halaman gagal dimuat</h3>" +
@@ -103,8 +117,39 @@ class MainActivity : AppCompatActivity() {
                 return try { filePicker.launch(params.createIntent()); true }
                 catch (_: Exception) { fileCallback = null; false }
             }
+
+            // Jendela popup: hanya untuk login (Google dll). Popup iklan langsung ditutup.
             override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean,
-                                        resultMsg: android.os.Message): Boolean = false
+                                        resultMsg: Message): Boolean {
+                if (!isUserGesture) return false
+                val popup = WebView(this@MainActivity)
+                applySettings(popup)
+                popup.webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest) =
+                        DohClient.fetch(r)
+                    override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
+                        if (isLoginHost(r.url) && !AdBlocker.isAd(r.url)) return false
+                        closePopup(false); return true
+                    }
+                    override fun onPageStarted(v: WebView, url: String, f: Bitmap?) {
+                        if (url.startsWith("about:")) return
+                        val u = Uri.parse(url)
+                        if (AdBlocker.isAd(u) || !isLoginHost(u)) closePopup(false)
+                    }
+                }
+                popup.webChromeClient = object : WebChromeClient() {
+                    override fun onCloseWindow(window: WebView) { closePopup(true) }
+                }
+                popupDialog?.dismiss()
+                popupDialog = Dialog(this@MainActivity, android.R.style.Theme_DeviceDefault_NoActionBar).apply {
+                    setContentView(popup)
+                    setOnDismissListener { popup.destroy(); popupDialog = null }
+                    show()
+                }
+                (resultMsg.obj as WebView.WebViewTransport).webView = popup
+                resultMsg.sendToTarget()
+                return true
+            }
         }
 
         swipe.setOnRefreshListener {
@@ -121,6 +166,12 @@ class MainActivity : AppCompatActivity() {
 
         if (savedInstanceState != null) webView.restoreState(savedInstanceState)
         else webView.loadUrl(startUrl)
+    }
+
+    private fun closePopup(reload: Boolean) {
+        popupDialog?.dismiss()
+        popupDialog = null
+        if (reload) webView.reload()   // selesai login: muat ulang supaya sudah masuk
     }
 
     private fun openExternal(uri: Uri) {

@@ -33,12 +33,18 @@ object DohClient {
         base.newBuilder().dns(dns).followRedirects(true).followSslRedirects(true).build()
     }
 
+    // Domain login Google tidak lewat jalur DNS khusus (tidak diblokir & butuh cookie asli)
+    private val NO_DOH = listOf("google.com", "googleapis.com", "gstatic.com",
+        "googleusercontent.com", "youtube.com", "facebook.com", "fbcdn.net")
+
     private val SKIP_HEADERS = setOf("content-encoding", "content-length", "set-cookie", "transfer-encoding")
 
     fun fetch(req: WebResourceRequest): WebResourceResponse? {
         if (!ENABLED || req.method != "GET") return null
         val url = req.url.toString()
         if (!url.startsWith("http")) return null
+        val host = req.url.host ?: return null
+        if (NO_DOH.any { host == it || host.endsWith(".$it") }) return null
         return try {
             val b = Request.Builder().url(url)
             req.requestHeaders.forEach { (k, v) ->
